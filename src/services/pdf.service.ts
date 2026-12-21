@@ -613,7 +613,7 @@ export async function generateInvoicePdf(invoiceId: number) {
                         <th style="width: 24%">Name of Product / Service</th>
                         <th style="width: 9%">HSN / SAC</th>
                         <th style="width: 7%">Qty</th>
-                        <th style="width: 10%">Rate (₹)</th>
+                        <th style="width: 10%">Rate incl. GST (₹)</th>
                         <th style="width: 12%">Taxable Value</th>
                         <th style="width: 7%">GST %</th>
                         <th style="width: 12%">GST Amount</th>

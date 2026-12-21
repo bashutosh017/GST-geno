@@ -355,12 +355,12 @@ export default function ProductScreen() {
                     />
 
                     <Text style={styles.label}>
-                        Product Price (₹) *
+                        Product Price (₹, GST inclusive) *
                     </Text>
 
                     <TextInput
                         style={styles.input}
-                        placeholder="Enter price"
+                        placeholder="Enter price including GST"
                         keyboardType="decimal-pad"
                         value={price}
                         onChangeText={setPrice}

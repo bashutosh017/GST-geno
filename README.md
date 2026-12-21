@@ -52,6 +52,7 @@ Whether you are creating an invoice, managing your product catalogue, or checkin
 - Add products to your catalogue.
 - Manage product information.
 - Select saved products while preparing invoices.
+- Enter product prices inclusive of GST; GST is calculated within the entered price.
 
 ### Business Information
 - Maintain business details used in invoices.

@@ -679,7 +679,7 @@ export default function InvoiceScreen() {
                             </Text>
 
                             <Text style={styles.detail}>
-                                Unit Price: {formatRupees(item.unit_price_paise)}
+                                Unit Price (incl. GST): {formatRupees(item.unit_price_paise)}
                             </Text>
 
                             <Text style={styles.detail}>
@@ -958,7 +958,7 @@ export default function InvoiceScreen() {
                                     {product.name}
                                 </Text>
                                 <Text style={styles.detail}>
-                                    Price: {formatRupees(product.price_paise)}
+                                    Price (incl. GST): {formatRupees(product.price_paise)}
                                 </Text>
                                 <Text style={styles.detail}>
                                     GST: {product.gst_rate_basis_points / 100}%

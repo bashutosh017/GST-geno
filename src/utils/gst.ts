@@ -78,13 +78,14 @@ export function calculateGST(
         throw new Error('Invalid GST rate');
     }
 
-    const taxableAmountPaise = Math.round(
+    const totalAmountPaise = Math.round(
         quantity * unitPricePaise
     );
 
-    const totalTaxPaise = Math.round(
-        taxableAmountPaise * gstRateBasisPoints / 10000
+    const taxableAmountPaise = Math.round(
+        totalAmountPaise * 10000 / (10000 + gstRateBasisPoints)
     );
+    const totalTaxPaise = totalAmountPaise - taxableAmountPaise;
 
     let cgstPaise = 0;
     let sgstPaise = 0;
@@ -103,6 +104,6 @@ export function calculateGST(
         sgstPaise,
         igstPaise,
         totalTaxPaise,
-        totalAmountPaise: taxableAmountPaise + totalTaxPaise
+        totalAmountPaise
     };
 }

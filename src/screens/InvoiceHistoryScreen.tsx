@@ -432,7 +432,7 @@ export default function InvoiceHistoryScreen() {
                                 </Text>
 
                                 <Text style={styles.smallText}>
-                                    Rate: {formatRupees(item.unit_price_paise)}
+                                    Rate (incl. GST): {formatRupees(item.unit_price_paise)}
                                 </Text>
 
                                 <Text style={styles.smallText}>
