@@ -146,6 +146,14 @@ export default function ProductScreen() {
             return;
         }
 
+        if (/^[\d.,\s]*\d/.test(unit.trim())) {
+            Alert.alert(
+                'Validation',
+                'Unit must be a label such as BAG, KG or PCS, not a number. Enter the quantity on the invoice.'
+            );
+            return;
+        }
+
         const product: Product = {
             name: name.trim(),
             hsn_sac: hsn.trim(),

@@ -60,6 +60,8 @@ export interface InvoiceRecord extends InvoiceSummary {
     cgst_paise: number;
     sgst_paise: number;
     igst_paise: number;
+    price_includes_gst: number;
+
     supplier_business_name: string | null;
     supplier_gstin: string | null;
     supplier_address: string | null;
@@ -72,6 +74,7 @@ export interface InvoiceRecord extends InvoiceSummary {
     supplier_ifsc_code: string | null;
     supplier_upi_id: string | null;
     supplier_upi_payee_name: string | null;
+
     cancelled_at: string | null;
     cancellation_reason: string | null;
     items: InvoiceItemRecord[];
@@ -111,6 +114,11 @@ interface InvoiceTotals {
     total: number;
 }
 
+interface ValidatedInvoiceInput {
+    customerId: number;
+    placeOfSupply: string;
+}
+
 function isValidInvoiceDate(value: string): boolean {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) {
         return false;
@@ -124,10 +132,16 @@ function isValidInvoiceDate(value: string): boolean {
     );
 }
 
-export async function createInvoice(input: CreateInvoiceInput) {
-    const customerId = input.customer.id;
+function validateInvoiceInput(
+    input: CreateInvoiceInput
+): ValidatedInvoiceInput {
+    const customerId = input.customer?.id;
 
-    if (typeof customerId !== 'number' || !Number.isInteger(customerId)) {
+    if (
+        typeof customerId !== 'number' ||
+        !Number.isInteger(customerId) ||
+        customerId <= 0
+    ) {
         throw new Error('A saved customer is required to create an invoice.');
     }
 
@@ -143,19 +157,81 @@ export async function createInvoice(input: CreateInvoiceInput) {
         throw new Error('Place of Supply must be a valid GST state code.');
     }
 
-    if (input.items.length === 0) {
+    if (!Array.isArray(input.items) || input.items.length === 0) {
         throw new Error('At least one invoice item is required.');
     }
 
     for (const item of input.items) {
-        if (!Number.isInteger(item.product_id)) {
+        if (
+            !Number.isInteger(item.product_id) ||
+            item.product_id <= 0
+        ) {
             throw new Error('Invoice item has an invalid product ID.');
         }
 
         if (!Number.isFinite(item.quantity) || item.quantity <= 0) {
             throw new Error('Invoice item quantity must be greater than zero.');
         }
+
+        if (
+            !Number.isFinite(item.unit_price_paise) ||
+            item.unit_price_paise < 0
+        ) {
+            throw new Error('Invoice item has an invalid unit price.');
+        }
+
+        if (
+            !Number.isFinite(item.gst_rate_basis_points) ||
+            item.gst_rate_basis_points < 0
+        ) {
+            throw new Error('Invoice item has an invalid GST rate.');
+        }
     }
+
+    return {
+        customerId,
+        placeOfSupply
+    };
+}
+
+function calculateInvoiceTotals(
+    items: InvoiceItemInput[],
+    supplyType: SupplyType
+) {
+    const totals: InvoiceTotals = {
+        taxable: 0,
+        cgst: 0,
+        sgst: 0,
+        igst: 0,
+        total: 0
+    };
+
+    const calculatedItems = items.map(item => {
+        const calculation = calculateGST(
+            item.quantity,
+            item.unit_price_paise,
+            item.gst_rate_basis_points,
+            supplyType
+        );
+
+        totals.taxable += calculation.taxableAmountPaise;
+        totals.cgst += calculation.cgstPaise;
+        totals.sgst += calculation.sgstPaise;
+        totals.igst += calculation.igstPaise;
+        totals.total += calculation.totalAmountPaise;
+
+        return {
+            ...item,
+            calculation
+        };
+    });
+
+    return { totals, calculatedItems };
+}
+
+export async function createInvoice(input: CreateInvoiceInput) {
+    const { customerId, placeOfSupply } =
+        validateInvoiceInput(input);
 
     const db = await getDatabase();
     let invoiceNumber = '';
@@ -186,36 +262,20 @@ export async function createInvoice(input: CreateInvoiceInput) {
         }
 
         const supplyType: SupplyType =
-            supplierState === placeOfSupply ? 'INTRA_STATE' : 'INTER_STATE';
+            supplierState === placeOfSupply
+                ? 'INTRA_STATE'
+                : 'INTER_STATE';
 
         if (input.supply_type !== supplyType) {
-            throw new Error('Supply type does not match the business and customer states.');
+            throw new Error(
+                'Supply type does not match the business and customer states.'
+            );
         }
 
-        const totals: InvoiceTotals = {
-            taxable: 0,
-            cgst: 0,
-            sgst: 0,
-            igst: 0,
-            total: 0
-        };
-
-        const calculatedItems = input.items.map(item => {
-            const calculation = calculateGST(
-                item.quantity,
-                item.unit_price_paise,
-                item.gst_rate_basis_points,
-                supplyType
-            );
-
-            totals.taxable += calculation.taxableAmountPaise;
-            totals.cgst += calculation.cgstPaise;
-            totals.sgst += calculation.sgstPaise;
-            totals.igst += calculation.igstPaise;
-            totals.total += calculation.totalAmountPaise;
-
-            return { ...item, calculation };
-        });
+        const { totals, calculatedItems } = calculateInvoiceTotals(
+            input.items,
+            supplyType
+        );
 
         const sequence = business.next_invoice_number ?? 1;
         const prefix = business.invoice_prefix?.trim() || 'INV';
@@ -235,7 +295,9 @@ export async function createInvoice(input: CreateInvoiceInput) {
         );
 
         if (reservation.changes !== 1) {
-            throw new Error('Unable to reserve the next invoice number. Please try again.');
+            throw new Error(
+                'Unable to reserve the next invoice number. Please try again.'
+            );
         }
 
         const invoiceResult = await db.runAsync(
@@ -255,6 +317,7 @@ export async function createInvoice(input: CreateInvoiceInput) {
                 sgst_paise,
                 igst_paise,
                 total_paise,
+                price_includes_gst,
                 supplier_business_name,
                 supplier_gstin,
                 supplier_address,
@@ -269,8 +332,8 @@ export async function createInvoice(input: CreateInvoiceInput) {
                 supplier_upi_payee_name
             )
             VALUES (
-                ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
             )`,
             invoiceNumber,
             customer.id,
@@ -287,6 +350,7 @@ export async function createInvoice(input: CreateInvoiceInput) {
             totals.sgst,
             totals.igst,
             totals.total,
+            1,
             business.business_name,
             business.gstin,
             business.address,
@@ -337,6 +401,154 @@ export async function createInvoice(input: CreateInvoiceInput) {
     return { invoiceNumber };
 }
 
+export async function updateDraftInvoice(
+    id: number,
+    input: CreateInvoiceInput
+): Promise<{ invoiceNumber: string }> {
+    if (!Number.isInteger(id) || id <= 0) {
+        throw new Error('Invalid draft invoice ID.');
+    }
+
+    const { customerId, placeOfSupply } =
+        validateInvoiceInput(input);
+
+    const db = await getDatabase();
+    let invoiceNumber = '';
+
+    await db.withTransactionAsync(async () => {
+        const [existing, business, customer] = await Promise.all([
+            db.getFirstAsync<{
+                invoice_number: string;
+                status: string;
+            }>(
+                'SELECT invoice_number, status FROM invoices WHERE id = ?',
+                id
+            ),
+            db.getFirstAsync<BusinessSettingsRow>(
+                'SELECT * FROM business_settings WHERE id = 1'
+            ),
+            db.getFirstAsync<CustomerRow>(
+                'SELECT * FROM customers WHERE id = ?',
+                customerId
+            )
+        ]);
+
+        if (!existing || existing.status !== 'DRAFT') {
+            throw new Error('Only existing draft invoices can be edited.');
+        }
+
+        if (!business) {
+            throw new Error('Business settings could not be loaded.');
+        }
+
+        if (!customer) {
+            throw new Error('The selected customer no longer exists.');
+        }
+
+        const supplierState = normalizeStateCode(business.state_code);
+
+        if (!supplierState) {
+            throw new Error('Business state code is required.');
+        }
+
+        const supplyType: SupplyType =
+            supplierState === placeOfSupply
+                ? 'INTRA_STATE'
+                : 'INTER_STATE';
+
+        if (input.supply_type !== supplyType) {
+            throw new Error(
+                'Supply type does not match the business and customer states.'
+            );
+        }
+
+        const { totals, calculatedItems } = calculateInvoiceTotals(
+            input.items,
+            supplyType
+        );
+
+        const result = await db.runAsync(
+            `UPDATE invoices SET
+                customer_id = ?,
+                customer_name = ?,
+                customer_gstin = ?,
+                customer_address = ?,
+                customer_phone = ?,
+                customer_state_code = ?,
+                invoice_date = ?,
+                place_of_supply_state_code = ?,
+                supply_type = ?,
+                taxable_amount_paise = ?,
+                cgst_paise = ?,
+                sgst_paise = ?,
+                igst_paise = ?,
+                total_paise = ?,
+                price_includes_gst = 1
+             WHERE id = ? AND status = 'DRAFT'`,
+            customer.id,
+            customer.name,
+            customer.gstin,
+            customer.address,
+            customer.phone,
+            customer.state_code,
+            input.invoice_date,
+            placeOfSupply,
+            supplyType,
+            totals.taxable,
+            totals.cgst,
+            totals.sgst,
+            totals.igst,
+            totals.total,
+            id
+        );
+
+        if (result.changes !== 1) {
+            throw new Error('Unable to update this draft invoice.');
+        }
+
+        await db.runAsync(
+            'DELETE FROM invoice_items WHERE invoice_id = ?',
+            id
+        );
+
+        for (const item of calculatedItems) {
+            await db.runAsync(
+                `INSERT INTO invoice_items (
+                    invoice_id,
+                    product_id,
+                    product_name,
+                    hsn_sac,
+                    quantity,
+                    unit_price_paise,
+                    gst_rate_basis_points,
+                    taxable_amount_paise,
+                    cgst_paise,
+                    sgst_paise,
+                    igst_paise,
+                    total_paise
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                id,
+                item.product_id,
+                item.product_name,
+                item.hsn_sac ?? null,
+                item.quantity,
+                item.unit_price_paise,
+                item.gst_rate_basis_points,
+                item.calculation.taxableAmountPaise,
+                item.calculation.cgstPaise,
+                item.calculation.sgstPaise,
+                item.calculation.igstPaise,
+                item.calculation.totalAmountPaise
+            );
+        }
+
+        invoiceNumber = existing.invoice_number;
+    });
+
+    return { invoiceNumber };
+}
+
 export async function getInvoices(): Promise<InvoiceSummary[]> {
     const db = await getDatabase();
 
@@ -357,6 +569,7 @@ export async function getInvoiceById(
     id: number
 ): Promise<InvoiceRecord | null> {
     const db = await getDatabase();
+
     const invoice = await db.getFirstAsync<Omit<InvoiceRecord, 'items'>>(
         'SELECT * FROM invoices WHERE id = ?',
         id
@@ -382,6 +595,7 @@ export async function getInvoiceById(
 
 export async function issueInvoice(id: number): Promise<void> {
     const db = await getDatabase();
+
     const result = await db.runAsync(
         `UPDATE invoices
          SET status = 'ISSUED'
@@ -405,6 +619,7 @@ export async function cancelInvoice(
     }
 
     const db = await getDatabase();
+
     const result = await db.runAsync(
         `UPDATE invoices
          SET

@@ -33,6 +33,7 @@ import {
 
 import {
     createInvoice,
+    updateDraftInvoice,
     getInvoiceById
 } from '../services/invoice.service';
 
@@ -434,150 +435,151 @@ export default function InvoiceScreen() {
     }
 
     async function handleContinue() {
-        if (isSaving) {
-            return;
-        }
+    if (isSaving) {
+        return;
+    }
 
-        if (!selectedCustomer) {
-            Alert.alert(
-                'Customer Required',
-                'Please select a customer.'
-            );
-            return;
-        }
+    if (!selectedCustomer) {
+        Alert.alert(
+            'Customer Required',
+            'Please select a customer.'
+        );
+        return;
+    }
 
-        if (!invoiceDate.trim()) {
-            Alert.alert(
-                'Invoice Date Required',
-                'Please enter the invoice date.'
-            );
-            return;
-        }
+    if (!invoiceDate.trim()) {
+        Alert.alert(
+            'Invoice Date Required',
+            'Please enter the invoice date.'
+        );
+        return;
+    }
 
-        const datePattern = /^\d{4}-\d{2}-\d{2}$/;
+    if (!isValidInvoiceDate(invoiceDate.trim())) {
+        Alert.alert(
+            'Invalid Invoice Date',
+            'Use the format YYYY-MM-DD, for example 2026-11-28.'
+        );
+        return;
+    }
 
-        if (!datePattern.test(invoiceDate.trim()) ||
-            !isValidInvoiceDate(invoiceDate.trim())) {
-            Alert.alert(
-                'Invalid Invoice Date',
-                'Use the format YYYY-MM-DD, for example 2026-11-28.'
-            );
-            return;
-        }
+    if (!supplierState.trim()) {
+        Alert.alert(
+            'Business State Required',
+            'Please save your business state code first.'
+        );
+        return;
+    }
 
-        if (!supplierState.trim()) {
-            Alert.alert(
-                'Business State Required',
-                'Please save your business state code first.'
-            );
-            return;
-        }
+    if (!placeOfSupply.trim() || !supplyType) {
+        Alert.alert(
+            'Place of Supply Required',
+            'Please enter the Place of Supply state code.'
+        );
+        return;
+    }
 
-        if (!placeOfSupply.trim() || !supplyType) {
-            Alert.alert(
-                'Place of Supply Required',
-                'Please enter the Place of Supply state code.'
-            );
-            return;
-        }
+    if (!normalizeStateCode(placeOfSupply)) {
+        Alert.alert(
+            'Invalid State Code',
+            'Enter a valid GST state code, such as 21.'
+        );
+        return;
+    }
 
-        if (!normalizeStateCode(placeOfSupply)) {
-            Alert.alert(
-                'Invalid State Code',
-                'Enter a valid GST state code, such as 21.'
-            );
-            return;
-        }
+    if (currentItems.length === 0) {
+        Alert.alert(
+            'Products Required',
+            'Please add at least one product.'
+        );
+        return;
+    }
 
-        if (!currentItems.length) {
-            Alert.alert(
-                'Products Required',
-                'Please add at least one product.'
-            );
-            return;
-        }
+    const invalidQuantity = currentItems.some(item => {
+        const input = quantityInputs[item.product_id];
 
-        const invalidQuantity = currentItems.some(item => {
-            const input = quantityInputs[item.product_id];
+        return (
+            input === undefined ||
+            input.trim() === '' ||
+            input === '.' ||
+            !Number.isFinite(Number(input)) ||
+            Number(input) <= 0 ||
+            !Number.isFinite(item.quantity) ||
+            item.quantity <= 0
+        );
+    });
 
-            return (
-                input === undefined ||
-                input.trim() === '' ||
-                input === '.' ||
-                !Number.isFinite(Number(input)) ||
-                Number(input) <= 0 ||
-                !Number.isFinite(item.quantity) ||
-                item.quantity <= 0
-            );
-        });
+    if (invalidQuantity) {
+        Alert.alert(
+            'Invalid Quantity',
+            'Please enter a valid quantity greater than zero for every product.'
+        );
+        return;
+    }
 
-        if (invalidQuantity) {
-            Alert.alert(
-                'Invalid Quantity',
-                'Please enter a valid quantity greater than zero for every product.'
-            );
-            return;
-        }
+    const hasInvalidCalculation = calculatedItems.some(
+        item => item.calculation === null
+    );
 
-        const hasInvalidCalculation = calculatedItems.some(
-            item => item.calculation === null
+    if (hasInvalidCalculation) {
+        Alert.alert(
+            'GST Calculation Error',
+            'Unable to calculate GST. Please check the product price, GST rate and Place of Supply.'
+        );
+        return;
+    }
+
+    setIsSaving(true);
+
+    try {
+        const invoiceInput = {
+            customer: selectedCustomer,
+            invoice_date: invoiceDate.trim(),
+            place_of_supply_state_code:
+                normalizeStateCode(placeOfSupply)!,
+            supply_type: supplyType,
+            items: currentItems
+        };
+
+        const result = draftId !== undefined
+            ? await updateDraftInvoice(draftId, invoiceInput)
+            : await createInvoice(invoiceInput);
+
+        Alert.alert(
+            'Invoice Saved Successfully',
+            `Invoice Number: ${result.invoiceNumber}\n\n` +
+            'Status: DRAFT\n' +
+            `Total: ${formatRupees(totals.total)}`
         );
 
-        if (hasInvalidCalculation) {
-            Alert.alert(
-                'GST Calculation Error',
-                'Unable to calculate GST. Please check the product price, GST rate and Place of Supply.'
-            );
+        if (draftId !== undefined) {
+            router.back();
             return;
         }
 
-        setIsSaving(true);
+        setInvoiceItems([]);
+        setQuantityInputs({});
+        setCustomerId(null);
+        setPlaceOfSupply(null);
+        setInvoiceDate(null);
 
-        try {
-            const result = await createInvoice({
-                customer: selectedCustomer,
-                invoice_date: invoiceDate.trim(),
-                place_of_supply_state_code:
-                    normalizeStateCode(placeOfSupply)!,
-                supply_type: supplyType,
-                items: currentItems
-            }, draftId);
+    } catch (error) {
+        console.error(
+            'Invoice saving failed:',
+            error
+        );
 
-            Alert.alert(
-                'Invoice Saved Successfully',
-                `Invoice Number: ${result.invoiceNumber}\n\n` +
-                `Status: DRAFT\n` +
-                `Total: ${formatRupees(totals.total)}`
-            );
+        Alert.alert(
+            'Invoice Error',
+            error instanceof Error
+                ? error.message
+                : 'Unable to save invoice.'
+        );
 
-            if (draftId !== undefined) {
-                router.back();
-                return;
-            }
-
-            setInvoiceItems([]);
-            setQuantityInputs({});
-            setCustomerId(null);
-            setPlaceOfSupply(null);
-            setInvoiceDate(null);
-
-        } catch (error) {
-            console.error(
-                'Invoice creation failed:',
-                error
-            );
-
-            Alert.alert(
-                'Invoice Error',
-                error instanceof Error
-                    ? error.message
-                    : 'Unable to save invoice.'
-            );
-
-        } finally {
-            setIsSaving(false);
-        }
+    } finally {
+        setIsSaving(false);
     }
+}
 
     if (loading) {
         return (

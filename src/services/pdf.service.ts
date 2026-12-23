@@ -1,7 +1,9 @@
+import * as QRCode from 'qrcode';
 import * as Print from 'expo-print';
 import { File, Paths } from 'expo-file-system';
 
 import { getInvoiceById } from './invoice.service';
+import { cleanUnit } from '../utils/unit';
 
 function escapeHtml(value: unknown): string {
     return String(value ?? '')
@@ -106,7 +108,7 @@ export async function generateInvoicePdf(invoiceId: number) {
     if (invoice.items.length === 0) throw new Error('This invoice has no items.');
 
     const itemsHtml = invoice.items.map((item, index) => {
-        const unit = String(item.unit || 'PCS').trim().toUpperCase();
+        const unit = cleanUnit(item.unit);
         const taxableUnitPaise = item.quantity > 0
             ? Math.round(item.taxable_amount_paise / item.quantity)
             : item.taxable_amount_paise;
@@ -126,7 +128,7 @@ export async function generateInvoicePdf(invoiceId: number) {
     }).join('');
 
     const totalQuantityHtml = invoice.items
-        .map(item => `${formatQuantity(item.quantity)} ${escapeHtml(String(item.unit || 'PCS').trim().toUpperCase())}`)
+        .map(item => `${formatQuantity(item.quantity)} ${cleanUnit(item.unit)}`)
         .join(', ');
 
     const taxMap = new Map<string, TaxSummaryRow>();
@@ -247,17 +249,10 @@ export async function generateInvoicePdf(invoiceId: number) {
         invoice.customer_phone ? `Phone: ${invoice.customer_phone}` : null
     ].filter((value): value is string => Boolean(value)).join('<br>');
 
-    const roundedOffPaise =
-        (invoice.total_paise % 100) === 0
-            ? 0
-            : 100 - (invoice.total_paise % 100);
-    const roundedGrandTotal = invoice.total_paise + roundedOffPaise;
-    const taxAndTaxable = invoice.taxable_amount_paise +
-        invoice.cgst_paise + invoice.sgst_paise + invoice.igst_paise;
-    const displayRoundOff = Math.max(
-        -100,
-        Math.min(100, roundedGrandTotal - taxAndTaxable)
-    );
+    // Whatever separates the stored total from the line amounts, so the
+    // printed rows always add up to the total (and to the QR amount).
+    const roundOffPaise = invoice.total_paise - (invoice.taxable_amount_paise +
+        invoice.cgst_paise + invoice.sgst_paise + invoice.igst_paise);
 
     const businessName = escapeHtml(invoice.supplier_business_name || 'Business');
     const stateName = invoice.supplier_state_code
@@ -268,6 +263,51 @@ export async function generateInvoicePdf(invoiceId: number) {
         : invoice.place_of_supply_state_code
             ? `State Name : Code : ${escapeHtml(invoice.place_of_supply_state_code)}`
             : '';
+
+    // Only an issued invoice may be paid.
+    const upiId = String(invoice.supplier_upi_id || '').trim();
+    const payeeName = String(
+        invoice.supplier_upi_payee_name || invoice.supplier_business_name || ''
+    ).trim();
+    let qrHtml = '';
+
+    if (upiId && invoice.status === 'ISSUED' && invoice.total_paise > 0) {
+        const paymentUri =
+            `upi://pay?pa=${encodeURIComponent(upiId).replace(/%40/g, '@')}` +
+            `&pn=${encodeURIComponent(payeeName)}` +
+            `&am=${(invoice.total_paise / 100).toFixed(2)}` +
+            '&cu=INR' +
+            `&tn=${encodeURIComponent(`Invoice ${invoice.invoice_number}`)}`;
+        const svg = await QRCode.toString(paymentUri, {
+            type: 'svg',
+            errorCorrectionLevel: 'M',
+            margin: 2,
+            width: 110
+        });
+        qrHtml = `${svg}<div>Scan to pay ₹ ${formatRupees(invoice.total_paise)} by UPI</div>`;
+    } else if (upiId && invoice.status !== 'ISSUED') {
+        qrHtml = `<strong>${escapeHtml(invoice.status)}: do not pay</strong>`;
+    }
+
+    const bankLines = ([
+        ['Bank Name', invoice.supplier_bank_name],
+        ['Account Holder', invoice.supplier_account_holder],
+        ['Account Number', invoice.supplier_account_number],
+        ['IFSC Code', invoice.supplier_ifsc_code],
+        ['UPI ID', upiId]
+    ] as [string, string | null][])
+        .filter(([, value]) => Boolean(value))
+        .map(([label, value]) => `<div>${label}: <strong>${escapeHtml(value)}</strong></div>`)
+        .join('');
+
+    const paymentHtml = bankLines ? `
+        <table class="payment-table no-break">
+            <tr>
+                <td class="bank"><div class="declaration-title">Bank Details</div>${bankLines}</td>
+                <td class="qr">${qrHtml}</td>
+            </tr>
+        </table>
+    ` : '';
 
     const html = `
     <!DOCTYPE html>
@@ -398,6 +438,15 @@ export async function generateInvoicePdf(invoiceId: number) {
                 height: 28px;
                 padding: 5px 7px;
             }
+            .payment-table td {
+                border: 1px solid #777;
+                padding: 6px 7px;
+                vertical-align: top;
+                line-height: 1.5;
+            }
+            .payment-table .bank { width: 58%; }
+            .payment-table .qr { width: 42%; text-align: center; }
+            .payment-table svg { width: 110px; height: 110px; }
             .sign-table td {
                 height: 72px;
                 padding: 6px 7px;
@@ -441,8 +490,8 @@ export async function generateInvoicePdf(invoiceId: number) {
                             </tr>
                             <tr>
                                 <td colspan="2" style="border-right:0;height:42px">
-                                    <span class="meta-label">Customer Payment Status</span>
-                                    <strong>${invoice.status === 'ISSUED' ? 'Payment Received' : escapeHtml(invoice.status)}</strong>
+                                    <span class="meta-label">Invoice Status</span>
+                                    <strong>${escapeHtml(invoice.status)}</strong>
                                 </td>
                             </tr>
                         </table>
@@ -458,7 +507,6 @@ export async function generateInvoicePdf(invoiceId: number) {
                         ${customerAddress ? `<div class="party-address">${customerAddress}</div>` : ''}
                         ${customerState ? `<div>${customerState}</div>` : ''}
                         <div>Terms of Delivery / Notes</div>
-                        <div>Customer Payment ${invoice.status === 'ISSUED' ? 'Received' : escapeHtml(invoice.status)}</div>
                     </td>
                     <td rowspan="2"></td>
                 </tr>
@@ -507,7 +555,7 @@ export async function generateInvoicePdf(invoiceId: number) {
                     `}
                     <tr>
                         <td></td><td class="right"><strong>Rounded Off</strong></td><td colspan="5"></td>
-                        <td class="right">${displayRoundOff >= 0 ? '' : '-'}${formatRupees(Math.abs(displayRoundOff))}</td>
+                        <td class="right">${formatRupees(roundOffPaise)}</td>
                     </tr>
                     <tr class="total-row">
                         <td colspan="3" class="right">Total</td>
@@ -534,6 +582,8 @@ export async function generateInvoicePdf(invoiceId: number) {
                 <strong>Tax Amount (in words) :</strong>
                 ${escapeHtml(amountInWords(invoice.cgst_paise + invoice.sgst_paise + invoice.igst_paise))}
             </div>
+
+            ${paymentHtml}
 
             <table class="sign-table no-break">
                 <tr>
