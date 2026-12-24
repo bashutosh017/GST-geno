@@ -1,0 +1,58 @@
+name: Auto Bug Issue
+
+on:
+  workflow_run:
+    workflows: ["CI Checks"]
+    types: [completed]
+
+permissions:
+  issues: write
+  actions: read
+
+jobs:
+  report-failure:
+    if: ${{ github.event.workflow_run.conclusion == 'failure' && github.event.workflow_run.head_branch == 'main' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Create or update CI failure issue
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const run = context.payload.workflow_run;
+            const title = "[CI] Automated check failure on main";
+            const runUrl = run.html_url;
+            const commitSha = run.head_sha.slice(0, 7);
+
+            const body = [
+              `Automated CI checks failed on \`main\` at commit \`${commitSha}\`.`,
+              ``,
+              `- **Failed run:** ${runUrl}`,
+              `- **Triggered by:** ${run.actor.login}`,
+              ``,
+              `Please inspect the Ruff / Pytest logs in the run above.`
+            ].join("\n");
+
+            const { data: issues } = await github.rest.issues.listForRepo({
+              owner,
+              repo,
+              state: "open",
+              labels: "automated-bug"
+            });
+
+            if (issues.length > 0) {
+              await github.rest.issues.createComment({
+                owner,
+                repo,
+                issue_number: issues[0].number,
+                body: `Another CI failure occurred:\n\n${body}`
+              });
+            } else {
+              await github.rest.issues.create({
+                owner,
+                repo,
+                title,
+                body,
+                labels: ["bug", "automated-bug"]
+              });
+            }
