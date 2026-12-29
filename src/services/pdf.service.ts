@@ -92,14 +92,8 @@ function amountInWords(totalPaise: number): string {
     return `Indian Rupees ${words.join(' ')}${paiseText} Only`;
 }
 
-interface TaxSummaryRow {
-    hsn: string;
-    taxablePaise: number;
-    rateBasisPoints: number;
-    cgstPaise: number;
-    sgstPaise: number;
-    igstPaise: number;
-}
+// Shop's line of business, printed under the GSTIN.
+const DEALS_IN = 'DEALS IN : CEMENT, ROD AND PAINTS';
 
 export async function generateInvoicePdf(invoiceId: number) {
     const invoice = await getInvoiceById(invoiceId);
@@ -107,162 +101,57 @@ export async function generateInvoicePdf(invoiceId: number) {
     if (!invoice) throw new Error('Invoice not found.');
     if (invoice.items.length === 0) throw new Error('This invoice has no items.');
 
-    const itemsHtml = invoice.items.map((item, index) => {
-        const unit = cleanUnit(item.unit);
-        const taxableUnitPaise = item.quantity > 0
-            ? Math.round(item.taxable_amount_paise / item.quantity)
-            : item.taxable_amount_paise;
+    const intra = invoice.supply_type === 'INTRA_STATE';
+    const money = formatRupees;
+    const e = escapeHtml;
+    const taxCells = (c: number, sg: number, i: number) => intra
+        ? `<td colspan="2" class="r">${money(c)}</td><td colspan="2" class="r">${money(sg)}</td>`
+        : `<td colspan="4" class="r">${money(i)}</td>`;
 
-        return `
-            <tr>
-                <td class="center">${index + 1}</td>
-                <td class="goods-name">${escapeHtml(item.product_name)}</td>
-                <td class="center">${escapeHtml(item.hsn_sac || '-')}</td>
-                <td class="center">${formatQuantity(item.quantity)} ${escapeHtml(unit)}</td>
-                <td class="right">${formatRupees(item.unit_price_paise)}</td>
-                <td class="right">${formatRupees(taxableUnitPaise)}</td>
-                <td class="center">${escapeHtml(unit)}</td>
-                <td class="right">${formatRupees(item.taxable_amount_paise + item.cgst_paise + item.sgst_paise + item.igst_paise)}</td>
-            </tr>
-        `;
-    }).join('');
+    const itemRows = invoice.items.map((item, n) => `
+        <tr class="item">
+            <td>${n + 1}</td>
+            <td colspan="2"><b>${e(item.product_name)}</b></td>
+            <td class="c">${e(item.hsn_sac || '-')}</td>
+            <td class="c">${formatQuantity(item.quantity)}</td>
+            <td class="c">${e(cleanUnit(item.unit))}</td>
+            <td class="r">${money(item.unit_price_paise)}</td>
+            <td class="r">${money(item.taxable_amount_paise)}</td>
+            ${taxCells(item.cgst_paise, item.sgst_paise, item.igst_paise)}
+            <td class="r">${money(item.taxable_amount_paise + item.cgst_paise + item.sgst_paise + item.igst_paise)}</td>
+        </tr>`).join('');
 
-    const totalQuantityHtml = invoice.items
-        .map(item => `${formatQuantity(item.quantity)} ${cleanUnit(item.unit)}`)
-        .join(', ');
-
-    const taxMap = new Map<string, TaxSummaryRow>();
+    // One summary row per GST rate, so mixed-rate bills are labelled correctly.
+    const rates = new Map<number, { t: number; c: number; s: number; i: number }>();
     for (const item of invoice.items) {
-        const hsn = item.hsn_sac?.trim() || '-';
-        const key = `${hsn}|${item.gst_rate_basis_points}`;
-        const existing = taxMap.get(key);
-
-        if (existing) {
-            existing.taxablePaise += item.taxable_amount_paise;
-            existing.cgstPaise += item.cgst_paise;
-            existing.sgstPaise += item.sgst_paise;
-            existing.igstPaise += item.igst_paise;
-        } else {
-            taxMap.set(key, {
-                hsn,
-                taxablePaise: item.taxable_amount_paise,
-                rateBasisPoints: item.gst_rate_basis_points,
-                cgstPaise: item.cgst_paise,
-                sgstPaise: item.sgst_paise,
-                igstPaise: item.igst_paise
-            });
-        }
+        const row = rates.get(item.gst_rate_basis_points) ?? { t: 0, c: 0, s: 0, i: 0 };
+        row.t += item.taxable_amount_paise;
+        row.c += item.cgst_paise;
+        row.s += item.sgst_paise;
+        row.i += item.igst_paise;
+        rates.set(item.gst_rate_basis_points, row);
     }
+    const lineTotal = invoice.taxable_amount_paise + invoice.cgst_paise +
+        invoice.sgst_paise + invoice.igst_paise;
+    const roundOffPaise = invoice.total_paise - lineTotal;
 
-    const taxRows = Array.from(taxMap.values()).map(row => {
-        const totalTax = row.cgstPaise + row.sgstPaise + row.igstPaise;
-
-        if (invoice.supply_type === 'INTRA_STATE') {
-            const splitRate = row.rateBasisPoints / 200;
-            return `
-                <tr>
-                    <td>${escapeHtml(row.hsn)}</td>
-                    <td class="right">${formatRupees(row.taxablePaise)}</td>
-                    <td class="center">${formatGSTRate(Math.round(splitRate * 100))}</td>
-                    <td class="right">${formatRupees(row.cgstPaise)}</td>
-                    <td class="center">${formatGSTRate(Math.round(splitRate * 100))}</td>
-                    <td class="right">${formatRupees(row.sgstPaise)}</td>
-                    <td class="right">${formatRupees(totalTax)}</td>
-                </tr>
-            `;
-        }
-
-        const fullRate = row.rateBasisPoints / 100;
+    const summaryRows = Array.from(rates.entries()).map(([bp, row], n) => {
+        const tax = row.c + row.s + row.i;
         return `
-            <tr>
-                <td>${escapeHtml(row.hsn)}</td>
-                <td class="right">${formatRupees(row.taxablePaise)}</td>
-                <td class="center">${formatGSTRate(Math.round(fullRate * 100))}</td>
-                <td class="right">${formatRupees(row.igstPaise)}</td>
-                <td class="right">${formatRupees(totalTax)}</td>
-            </tr>
-        `;
+        <tr>
+            <td></td>
+            <td class="r">${money(row.t)}</td>
+            <td class="c">${formatGSTRate(bp)}</td>
+            ${intra
+                ? `<td class="r">${money(row.c)}<br><small>@ ${formatGSTRate(bp / 2)}</small></td>
+                   <td class="r">${money(row.s)}<br><small>@ ${formatGSTRate(bp / 2)}</small></td>`
+                : `<td colspan="2" class="r">${money(row.i)}</td>`}
+            <td class="r">${money(tax)}</td>
+            <td class="r">${money(row.t + tax)}</td>
+            ${n === 0 ? `<td colspan="5" rowspan="${rates.size}">Round Off</td>
+            <td class="r" rowspan="${rates.size}">${money(roundOffPaise)}</td>` : ''}
+        </tr>`;
     }).join('');
-
-    const taxTable = invoice.supply_type === 'INTRA_STATE'
-        ? `
-            <table class="tax-table">
-                <thead>
-                    <tr>
-                        <th rowspan="2">HSN/SAC</th>
-                        <th rowspan="2">Taxable Value</th>
-                        <th colspan="2">CGST</th>
-                        <th colspan="2">SGST/UTGST</th>
-                        <th rowspan="2">Total Tax Amount</th>
-                    </tr>
-                    <tr>
-                        <th>Rate</th><th>Amount</th>
-                        <th>Rate</th><th>Amount</th>
-                    </tr>
-                </thead>
-                <tbody>
-                    ${taxRows}
-                    <tr class="tax-total">
-                        <td>Total</td>
-                        <td class="right">${formatRupees(invoice.taxable_amount_paise)}</td>
-                        <td></td>
-                        <td class="right">${formatRupees(invoice.cgst_paise)}</td>
-                        <td></td>
-                        <td class="right">${formatRupees(invoice.sgst_paise)}</td>
-                        <td class="right">${formatRupees(invoice.cgst_paise + invoice.sgst_paise)}</td>
-                    </tr>
-                </tbody>
-            </table>
-        `
-        : `
-            <table class="tax-table">
-                <thead>
-                    <tr>
-                        <th>HSN/SAC</th>
-                        <th>Taxable Value</th>
-                        <th>IGST Rate</th>
-                        <th>IGST Amount</th>
-                        <th>Total Tax Amount</th>
-                    </tr>
-                </thead>
-                <tbody>
-                    ${taxRows}
-                    <tr class="tax-total">
-                        <td>Total</td>
-                        <td class="right">${formatRupees(invoice.taxable_amount_paise)}</td>
-                        <td></td>
-                        <td class="right">${formatRupees(invoice.igst_paise)}</td>
-                        <td class="right">${formatRupees(invoice.igst_paise)}</td>
-                    </tr>
-                </tbody>
-            </table>
-        `;
-
-    const supplierAddress = [
-        invoice.supplier_address,
-        invoice.supplier_phone ? `Phone: ${invoice.supplier_phone}` : null,
-        invoice.supplier_email ? `E-Mail: ${invoice.supplier_email}` : null
-    ].filter((value): value is string => Boolean(value)).join('<br>');
-
-    const customerAddress = [
-        invoice.customer_address,
-        invoice.customer_phone ? `Phone: ${invoice.customer_phone}` : null
-    ].filter((value): value is string => Boolean(value)).join('<br>');
-
-    // Whatever separates the stored total from the line amounts, so the
-    // printed rows always add up to the total (and to the QR amount).
-    const roundOffPaise = invoice.total_paise - (invoice.taxable_amount_paise +
-        invoice.cgst_paise + invoice.sgst_paise + invoice.igst_paise);
-
-    const businessName = escapeHtml(invoice.supplier_business_name || 'Business');
-    const stateName = invoice.supplier_state_code
-        ? `State Name : ${escapeHtml(invoice.supplier_state_code)}`
-        : '';
-    const customerState = invoice.customer_state_code
-        ? `State Name : ${escapeHtml(invoice.customer_state_code)}`
-        : invoice.place_of_supply_state_code
-            ? `State Name : Code : ${escapeHtml(invoice.place_of_supply_state_code)}`
-            : '';
 
     // Only an issued invoice may be paid.
     const upiId = String(invoice.supplier_upi_id || '').trim();
@@ -282,332 +171,107 @@ export async function generateInvoicePdf(invoiceId: number) {
             type: 'svg',
             errorCorrectionLevel: 'M',
             margin: 2,
-            width: 110
+            width: 96
         });
         qrHtml = `${svg}<div>Scan to pay ₹ ${formatRupees(invoice.total_paise)} by UPI</div>`;
     } else if (upiId && invoice.status !== 'ISSUED') {
         qrHtml = `<strong>${escapeHtml(invoice.status)}: do not pay</strong>`;
     }
 
-    const bankLines = ([
-        ['Bank Name', invoice.supplier_bank_name],
-        ['Account Holder', invoice.supplier_account_holder],
-        ['Account Number', invoice.supplier_account_number],
-        ['IFSC Code', invoice.supplier_ifsc_code],
-        ['UPI ID', upiId]
+    const supplierState = invoice.supplier_state_code || '';
+    const buyerState = invoice.customer_state_code || invoice.place_of_supply_state_code || '';
+    const stateLabel = (code: string) =>
+        `${code === '21' ? 'State Name : Odisha &nbsp; ' : ''}Code : ${e(code)}`;
+    const businessName = e(invoice.supplier_business_name || 'Business');
+
+    const bank = ([
+        ['Bank Name:', invoice.supplier_bank_name],
+        ['Account Number:', invoice.supplier_account_number],
+        ['IFSC Code:', invoice.supplier_ifsc_code],
+        ['Account Holder:', invoice.supplier_account_holder],
+        ['UPI ID:', upiId]
     ] as [string, string | null][])
         .filter(([, value]) => Boolean(value))
-        .map(([label, value]) => `<div>${label}: <strong>${escapeHtml(value)}</strong></div>`)
+        .map(([label, value]) => `<div class="kv"><span>${label}</span><b>${e(value)}</b></div>`)
         .join('');
 
-    const paymentHtml = bankLines ? `
-        <table class="payment-table no-break">
-            <tr>
-                <td class="bank"><div class="declaration-title">Bank Details</div>${bankLines}</td>
-                <td class="qr">${qrHtml}</td>
-            </tr>
-        </table>
-    ` : '';
-
-    const html = `
-    <!DOCTYPE html>
-    <html>
-    <head>
-        <meta charset="UTF-8">
-        <style>
-            @page { size: A4 portrait; margin: 7mm; }
-            * { box-sizing: border-box; }
-            body {
-                margin: 0;
-                color: #111;
-                font-family: Arial, Helvetica, sans-serif;
-                font-size: 8.5px;
-            }
-            .invoice {
-                width: 100%;
-                border: 1px solid #4b4b4b;
-            }
-            .title {
-                height: 28px;
-                padding-top: 8px;
-                font-size: 15px;
-                font-weight: 700;
-                text-align: center;
-            }
-            table {
-                width: 100%;
-                border-collapse: collapse;
-                table-layout: fixed;
-            }
-            .header-table td,
-            .items-table th,
-            .items-table td,
-            .tax-table th,
-            .tax-table td,
-            .tax-words,
-            .sign-table td {
-                border: 1px solid #777;
-            }
-            .header-table td {
-                height: 24px;
-                padding: 5px 7px;
-                vertical-align: top;
-            }
-            .supplier { width: 58%; }
-            .meta { width: 42%; }
-            .supplier-name {
-                font-size: 10.5px;
-                font-weight: 700;
-                margin-bottom: 3px;
-            }
-            .supplier-address,
-            .party-address {
-                line-height: 1.25;
-            }
-            .meta-table td {
-                width: 50%;
-                height: 32px;
-                border: 0;
-                border-right: 1px solid #777;
-                border-bottom: 1px solid #777;
-                padding: 4px 6px;
-            }
-            .meta-table tr:last-child td { border-bottom: 0; }
-            .meta-table td:last-child { border-right: 0; }
-            .meta-label { display: block; margin-bottom: 2px; }
-            .customer-table td {
-                height: 52px;
-                padding: 5px 7px;
-                vertical-align: top;
-            }
-            .customer-table .ship { width: 58%; }
-            .customer-table .buyer { width: 42%; }
-            .party-title { font-weight: 700; margin-bottom: 4px; }
-            .items-table th,
-            .tax-table th {
-                background: #fff;
-                font-weight: 700;
-                text-align: center;
-            }
-            .items-table th,
-            .items-table td {
-                padding: 4px 3px;
-                overflow-wrap: anywhere;
-                vertical-align: middle;
-            }
-            .items-table th { height: 30px; }
-            .items-table tbody tr:first-child td { height: 38px; }
-            .items-table .item-lines td {
-                height: 46px;
-                border-top: 0;
-            }
-            .items-table .goods-name {
-                text-transform: uppercase;
-                font-weight: 700;
-            }
-            .items-table .total-row td {
-                height: 26px;
-                font-weight: 700;
-            }
-            .center { text-align: center; }
-            .right { text-align: right; }
-            .amount-words {
-                padding: 7px;
-                height: 44px;
-                vertical-align: middle !important;
-            }
-            .amount-words .label {
-                display: block;
-                margin-bottom: 4px;
-            }
-            .amount-words strong { font-weight: 700; }
-            .eoe {
-                text-align: right;
-                font-style: italic;
-            }
-            .tax-table {
-                font-size: 8px;
-            }
-            .tax-table th,
-            .tax-table td {
-                height: 23px;
-                padding: 3px 4px;
-            }
-            .tax-table .tax-total td { font-weight: 700; }
-            .tax-words {
-                height: 28px;
-                padding: 5px 7px;
-            }
-            .payment-table td {
-                border: 1px solid #777;
-                padding: 6px 7px;
-                vertical-align: top;
-                line-height: 1.5;
-            }
-            .payment-table .bank { width: 58%; }
-            .payment-table .qr { width: 42%; text-align: center; }
-            .payment-table svg { width: 110px; height: 110px; }
-            .sign-table td {
-                height: 72px;
-                padding: 6px 7px;
-                vertical-align: bottom;
-            }
-            .sign-table .left-sign { width: 58%; }
-            .sign-table .right-sign { width: 42%; text-align: right; }
-            .signature-copy { margin-bottom: 30px; }
-            .declaration-title { font-weight: 700; margin-bottom: 5px; }
-            .declaration-copy { line-height: 1.25; }
-            .jurisdiction {
-                height: 18px;
-                padding-top: 5px;
-                text-align: center;
-                font-weight: 700;
-            }
-            .no-break { page-break-inside: avoid; }
-        </style>
-    </head>
-    <body>
-        <div class="invoice">
-            <div class="title">TAX INVOICE</div>
-
-            <table class="header-table">
-                <tr>
-                    <td class="supplier">
-                        <div class="supplier-name">${businessName}</div>
-                        ${supplierAddress ? `<div class="supplier-address">${supplierAddress}</div>` : ''}
-                        ${invoice.supplier_gstin ? `<div>GSTIN/UIN: ${escapeHtml(invoice.supplier_gstin)}</div>` : ''}
-                        ${stateName ? `<div>${stateName}</div>` : ''}
-                    </td>
-                    <td class="meta">
-                        <table class="meta-table">
-                            <tr>
-                                <td><span class="meta-label">Invoice No.</span><strong>${escapeHtml(invoice.invoice_number)}</strong></td>
-                                <td><span class="meta-label">Dated</span><strong>${formatDate(invoice.invoice_date)}</strong></td>
-                            </tr>
-                            <tr>
-                                <td><span class="meta-label">Reference No. &amp; Date.</span><strong>${escapeHtml(invoice.invoice_number)} dt. ${formatDate(invoice.invoice_date)}</strong></td>
-                                <td><span class="meta-label">Other References</span></td>
-                            </tr>
-                            <tr>
-                                <td colspan="2" style="border-right:0;height:42px">
-                                    <span class="meta-label">Invoice Status</span>
-                                    <strong>${escapeHtml(invoice.status)}</strong>
-                                </td>
-                            </tr>
-                        </table>
-                    </td>
-                </tr>
-            </table>
-
-            <table class="customer-table">
-                <tr>
-                    <td class="ship">
-                        <div class="party-title">Consignee (Ship to)</div>
-                        <strong>${escapeHtml(invoice.customer_name)}</strong>
-                        ${customerAddress ? `<div class="party-address">${customerAddress}</div>` : ''}
-                        ${customerState ? `<div>${customerState}</div>` : ''}
-                        <div>Terms of Delivery / Notes</div>
-                    </td>
-                    <td rowspan="2"></td>
-                </tr>
-                <tr>
-                    <td class="buyer">
-                        <div class="party-title">Buyer (Bill to)</div>
-                        <strong>${escapeHtml(invoice.customer_name)}</strong>
-                        ${customerAddress ? `<div class="party-address">${customerAddress}</div>` : ''}
-                        ${customerState ? `<div>${customerState}</div>` : ''}
-                    </td>
-                </tr>
-            </table>
-
-            <table class="items-table">
-                <thead>
-                    <tr>
-                        <th style="width:7%">Sl<br>No.</th>
-                        <th style="width:24%">Description of Goods</th>
-                        <th style="width:10%">HSN/SAC</th>
-                        <th style="width:10%">Quantity</th>
-                        <th style="width:10%">Rate (Incl. of Tax)</th>
-                        <th style="width:10%">Rate</th>
-                        <th style="width:7%">per</th>
-                        <th style="width:22%">Amount</th>
-                    </tr>
-                </thead>
-                <tbody>
-                    ${itemsHtml}
-                    <tr class="item-lines">
-                        <td></td><td></td><td></td><td></td><td></td><td></td><td></td><td></td>
-                    </tr>
-                    ${invoice.supply_type === 'INTRA_STATE' ? `
-                        <tr>
-                            <td></td><td class="right"><strong>CGST</strong></td><td colspan="5"></td>
-                            <td class="right">${formatRupees(invoice.cgst_paise)}</td>
-                        </tr>
-                        <tr>
-                            <td></td><td class="right"><strong>SGST</strong></td><td colspan="5"></td>
-                            <td class="right">${formatRupees(invoice.sgst_paise)}</td>
-                        </tr>
-                    ` : `
-                        <tr>
-                            <td></td><td class="right"><strong>IGST</strong></td><td colspan="5"></td>
-                            <td class="right">${formatRupees(invoice.igst_paise)}</td>
-                        </tr>
-                    `}
-                    <tr>
-                        <td></td><td class="right"><strong>Rounded Off</strong></td><td colspan="5"></td>
-                        <td class="right">${formatRupees(roundOffPaise)}</td>
-                    </tr>
-                    <tr class="total-row">
-                        <td colspan="3" class="right">Total</td>
-                        <td class="center">${escapeHtml(totalQuantityHtml)}</td>
-                        <td colspan="3"></td>
-                        <td class="right">₹ ${formatRupees(invoice.total_paise)}</td>
-                    </tr>
-                </tbody>
-            </table>
-
-            <table>
-                <tr>
-                    <td class="amount-words">
-                        <span class="label">Amount Chargeable (in words)</span>
-                        <strong>${escapeHtml(amountInWords(invoice.total_paise))}</strong>
-                    </td>
-                    <td style="width:20%;border:1px solid #777;border-left:0" class="amount-words eoe">E. &amp; O.E</td>
-                </tr>
-            </table>
-
-            ${taxTable}
-
-            <div class="tax-words">
-                <strong>Tax Amount (in words) :</strong>
-                ${escapeHtml(amountInWords(invoice.cgst_paise + invoice.sgst_paise + invoice.igst_paise))}
-            </div>
-
-            ${paymentHtml}
-
-            <table class="sign-table no-break">
-                <tr>
-                    <td class="left-sign">
-                        <strong>Company's PAN:</strong>
-                        ${invoice.supplier_gstin ? escapeHtml(invoice.supplier_gstin.slice(2, 12)) : '-'}
-                        <div style="margin-top:12px" class="declaration-title">Declaration</div>
-                        <div class="declaration-copy">
-                            We declare that this invoice shows the actual price of the goods
-                            described and that all particulars are true and correct.
-                        </div>
-                    </td>
-                    <td class="right-sign">
-                        <div>for ${businessName}</div>
-                        <div class="signature-copy"></div>
-                        <strong>Authorised Signatory</strong>
-                    </td>
-                </tr>
-            </table>
-            <div class="jurisdiction">SUBJECT TO ASKA JURISDICTION</div>
-        </div>
-    </body>
-    </html>
-    `;
+    const html = `<!DOCTYPE html>
+<html><head><meta charset="UTF-8"><style>
+@page { size: A4 portrait; margin: 8mm; }
+* { box-sizing: border-box; }
+body { margin: 0; color: #000; font: 9px Calibri, Carlito, Arial, sans-serif; }
+table { width: 100%; border-collapse: collapse; table-layout: fixed; }
+td, th { border: 1px solid #000; padding: 2px 3px; vertical-align: top; overflow-wrap: anywhere; }
+th { text-align: center; vertical-align: middle; }
+tr { page-break-inside: avoid; }
+.c { text-align: center; } .r { text-align: right; }
+.title { text-align: center; font-size: 12px; font-weight: 700; }
+.name { font-size: 13px; font-weight: 700; }
+.item td { border-top: 0; border-bottom: 0; }
+.filler td { height: 80px; border-top: 0; }
+.bank { display: flex; align-items: center; gap: 18px; }
+.details { min-width: 210px; }
+.kv { display: flex; margin-top: 3px; } .kv span { width: 80px; flex: none; }
+.qr { text-align: center; font-size: 8px; }
+.qr svg { display: block; margin: 0 auto; width: 96px; height: 96px; }
+.sign { margin-left: auto; align-self: stretch; display: flex; flex-direction: column; justify-content: space-between; text-align: right; font-weight: 700; }
+</style></head><body>
+<table>
+<colgroup>
+<col style="width:5%"><col style="width:12%"><col style="width:9%"><col style="width:9%"><col style="width:11%"><col style="width:8%">
+<col style="width:10%"><col style="width:11%"><col style="width:4%"><col style="width:4%"><col style="width:4%"><col style="width:4%"><col style="width:9%">
+</colgroup>
+<tr><td colspan="13" class="title">Tax Invoice</td></tr>
+<tr>
+  <td colspan="6" rowspan="6">
+    <div class="name">${businessName}</div>
+    <div>${e(invoice.supplier_address)}</div>
+    <div>GSTIN/UIN: ${e(invoice.supplier_gstin)}</div>
+    <div>${DEALS_IN}</div>
+    <div>${stateLabel(supplierState)}</div>
+    <div>Contact: ${e(invoice.supplier_phone)}</div>
+    <div>E-Mail : ${e(invoice.supplier_email)}</div>
+  </td>
+  <td colspan="2"><b>Invoice No.</b></td><td colspan="5"><b>Invoice Date :</b></td>
+</tr>
+<tr><td colspan="2">${e(invoice.invoice_number)}</td><td colspan="5">${formatDate(invoice.invoice_date)}</td></tr>
+<tr><td colspan="2">Reference No. &amp; Date</td><td colspan="5">Other References</td></tr>
+<tr><td colspan="2">&nbsp;<br>&nbsp;</td><td colspan="5">${invoice.status !== 'ISSUED' ? `<b>${e(invoice.status)}</b>` : ''}</td></tr>
+<tr><td colspan="2" class="c">Bill of lading/LR-RR No.</td><td colspan="5" class="c">Vehicle No.</td></tr>
+<tr><td colspan="2">&nbsp;</td><td colspan="5"></td></tr>
+<tr><td colspan="2">Buyer (Bill to)</td><td colspan="4">${e(invoice.customer_name)}</td><td colspan="7" rowspan="4"></td></tr>
+<tr><td colspan="2">Address / Phone</td><td colspan="4">${e([invoice.customer_address, invoice.customer_phone].filter(Boolean).join(', '))}</td></tr>
+<tr><td colspan="2"><b>GSTIN</b></td><td colspan="4">${e(invoice.customer_gstin)}</td></tr>
+<tr><td colspan="2">Place of Supply</td><td colspan="4">${stateLabel(buyerState)}</td></tr>
+<tr>
+  <th>Sl no.</th><th colspan="2">Description of Goods</th><th>HSN/SAC</th><th>QTY</th><th>Per Unit</th><th>Price/unit in Rs.</th><th>Taxable Value</th>
+  ${intra ? '<th colspan="2">CGST</th><th colspan="2">SGST</th>' : '<th colspan="4">IGST</th>'}
+  <th>Amount in Rs.</th>
+</tr>
+${itemRows}
+<tr class="filler"><td></td><td colspan="2"></td><td></td><td></td><td></td><td></td><td></td>${intra ? '<td colspan="2"></td><td colspan="2"></td>' : '<td colspan="4"></td>'}<td></td></tr>
+<tr><td></td><th colspan="2">Total</th><td></td><td></td><td></td><td></td><td class="r"><b>${money(invoice.taxable_amount_paise)}</b></td>
+  ${taxCells(invoice.cgst_paise, invoice.sgst_paise, invoice.igst_paise)}<td class="r"><b>${money(lineTotal)}</b></td></tr>
+<tr>
+  <td></td><th>Taxable Amount</th><th>Tax%</th>${intra ? '<th>CGST</th><th>SGST</th>' : '<th colspan="2">IGST</th>'}
+  <th>Tax value in Rs.</th><th>Invoice Value in Rs.</th><td colspan="5">Total in Rs.</td><td class="r">${money(invoice.total_paise)}</td>
+</tr>
+${summaryRows}
+<tr><td colspan="7"></td><td colspan="5">Received in Rs.</td><td></td></tr>
+<tr><td colspan="7"></td><td colspan="5"><b>Balance in Rs.</b></td><td></td></tr>
+<tr><td colspan="7"></td><td colspan="5">Discount</td><td></td></tr>
+<tr><td colspan="3">Invoice Amount in words :<br>&nbsp;</td><td colspan="5"><b>${e(amountInWords(invoice.total_paise))}</b></td><td colspan="5">E. &amp; O.E</td></tr>
+<tr><td colspan="13">
+  <div class="bank">
+    <div class="details"><div class="c">Bank Account Details:</div>${bank}</div>
+    <div class="qr">${qrHtml}</div>
+    <div class="sign"><div>For ${businessName}</div><div>Authorised Signatory</div></div>
+  </div>
+</td></tr>
+<tr><td colspan="13">Declaration: We declare that this Invoice shows the actual price of the goods described and that all particulars are true and correct.</td></tr>
+<tr><td colspan="13" class="c">SUBJECT TO ASKA JURISDICTION<br>This is a Computer Generated Invoice</td></tr>
+</table>
+</body></html>`;
 
     const result = await Print.printToFileAsync({ html, base64: true });
     if (!result.base64) throw new Error('PDF generation did not return file data.');
